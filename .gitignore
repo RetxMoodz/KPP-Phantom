@@ -1,0 +1,13 @@
+build/
+target/
+cli/target/
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.sys
+*.pfx
+*.cer
+.vs/
+.DS_Store
+.gemini/plan.md

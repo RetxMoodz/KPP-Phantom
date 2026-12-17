@@ -1,0 +1,19 @@
+[package]
+name = "kpp-cli"
+version = "0.1.0"
+edition = "2021"
+description = "KPP-Phantom user-mode diagnostic client"
+license = "MIT"
+
+[[bin]]
+name = "kpp-cli"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
