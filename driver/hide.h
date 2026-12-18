@@ -1,10 +1,9 @@
 /*
  * KPP-Phantom - hide.h
  *
- * KPP-safe callback neutralization. Every write is confined to the
- * NonPagedPoolNx EX_CALLBACK_ROUTINE_BLOCK / OB operation block behind a
- * registered callback. The watched notify arrays and PsLoadedModuleList are
- * never written.
+ * KPP-safe callback neutralization: pool-block pointer swaps, in-place entry
+ * disarm, and zero-edit phantom mode (notify mask + Ob rundown refs). The
+ * watched notify arrays and PsLoadedModuleList links are never written.
  */
 #ifndef KPP_HIDE_H
 #define KPP_HIDE_H
@@ -19,6 +18,9 @@ NTSTATUS KppHideOb(const KPP_HIDE_REQUEST *Request, KPP_HIDE_RESPONSE *Response)
 NTSTATUS KppHideStatus(KPP_PATCH_RESPONSE *Response);
 NTSTATUS KppHideRestoreAll(KPP_HIDE_RESPONSE *Response);
 NTSTATUS KppHideRestoreOne(const KPP_RESTORE_ONE_REQUEST *Request, KPP_HIDE_RESPONSE *Response);
+
+/* Fills the notify-mask / watchdog fields of a runtime status response. */
+VOID KppHideFillRuntimeStatus(KPP_RUNTIME_RESPONSE *Response);
 
 /* Unconditional restore; called from DriverUnload. */
 VOID KppHideTeardown(VOID);

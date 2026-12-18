@@ -68,6 +68,14 @@ static ULONG_PTR g_ProcessArray = 0;
 static ULONG_PTR g_ThreadArray = 0;
 static ULONG_PTR g_ImageArray = 0;
 static ULONG_PTR g_FsListHead = 0;
+static ULONG_PTR g_NotifyMask = 0;
+
+/* Cached callback-capable OBJECT_TYPEs (resolved once at DriverEntry) so the
+ * phantom-mode watchdog can re-walk the lists cheaply. */
+static ULONG_PTR g_ObTypes[64];
+static WCHAR     g_ObTypeNames[64][KPP_OB_TYPENAME_CHARS];
+static ULONG     g_ObTypeCount = 0;
+static BOOLEAN   g_ObTypesReady = FALSE;
 
 /* ------------------------------------------------------------------------- */
 /* Generic list validation                                                   */
@@ -375,6 +383,111 @@ KppFindNotifyArray(PCSTR PrimaryName, PCSTR FallbackName)
     return result;
 }
 
+/*
+ * PspNotifyEnableMask resolution.
+ *
+ * Every PsSet*NotifyRoutine registration worker updates the same global
+ * ULONG bitfield with `lock bts dword ptr [rip+disp32], imm8` (bits 0..4
+ * correspond to image / legacy process / Ex process / legacy thread / Ex
+ * thread). Scanning the registration workers for that instruction yields the
+ * exact dynamic global without any hard-coded build offset. Require the same
+ * target to be referenced by at least two distinct registration exports.
+ */
+#define KPP_BTS_RIP_LEN 9u
+
+static ULONG_PTR
+KppFindNotifyEnableMask(VOID)
+{
+    static const PCSTR names[3] = {
+        "PsSetCreateProcessNotifyRoutine",
+        "PsSetCreateThreadNotifyRoutine",
+        "PsSetLoadImageNotifyRoutineEx"
+    };
+    ULONG_PTR candTarget[16];
+    ULONG candVotes[16];
+    ULONG candBits[16];
+    LONG candLastExport[16];
+    ULONG candCount = 0;
+    ULONG e;
+    ULONG best = 0;
+    ULONG bestVotes = 0;
+
+    for (e = 0; e < 3; e++) {
+        KPP_CODE_WINDOW windows[KPP_MAX_WINDOWS];
+        ULONG windowCount;
+        ULONG w;
+        ULONG_PTR exportAddress = (ULONG_PTR)KppGetKernelExport(names[e]);
+
+        if (exportAddress == 0 || !KppNtContains(exportAddress)) {
+            continue;
+        }
+        windowCount = KppCollectCodeWindows(exportAddress, windows, KPP_MAX_WINDOWS);
+        for (w = 0; w < windowCount; w++) {
+            UCHAR code[KPP_SCAN_MAX_BYTES];
+            ULONG size = windows[w].Size;
+            ULONG i;
+
+            if (size > sizeof(code)) {
+                size = sizeof(code);
+            }
+            if (size < KPP_BTS_RIP_LEN || !KppSafeReadBytes(windows[w].Base, code, size)) {
+                continue;
+            }
+            for (i = 0; i + KPP_BTS_RIP_LEN <= size; i++) {
+                LONG disp;
+                ULONG imm;
+                ULONG_PTR target;
+                ULONG c;
+
+                if (code[i] != 0xF0 || code[i + 1] != 0x0F ||
+                    code[i + 2] != 0xBA || code[i + 3] != 0x2D) {
+                    continue;
+                }
+                RtlCopyMemory(&disp, code + i + 4, sizeof(disp));
+                imm = code[i + 8];
+                target = windows[w].Base + i + KPP_BTS_RIP_LEN + (LONG_PTR)disp;
+                if (imm > 4 || (target & 3u) != 0) {
+                    continue;
+                }
+                if (!KppNtDataContains(target) || !KppNtDataContains(target + 3)) {
+                    continue;
+                }
+                for (c = 0; c < candCount; c++) {
+                    if (candTarget[c] == target) {
+                        break;
+                    }
+                }
+                if (c == candCount) {
+                    if (candCount >= 16) {
+                        continue;
+                    }
+                    candTarget[candCount] = target;
+                    candVotes[candCount] = 0;
+                    candBits[candCount] = 0;
+                    candLastExport[candCount] = -1;
+                    candCount++;
+                }
+                candBits[c] |= (1u << imm);
+                if (candLastExport[c] != (LONG)e) {
+                    candLastExport[c] = (LONG)e;
+                    candVotes[c]++;
+                }
+            }
+        }
+    }
+
+    for (e = 0; e < candCount; e++) {
+        if (candVotes[e] > bestVotes) {
+            bestVotes = candVotes[e];
+            best = e;
+        }
+    }
+    if (candCount == 0 || bestVotes < 2 || candBits[best] == 0) {
+        return 0;
+    }
+    return candTarget[best];
+}
+
 /* ------------------------------------------------------------------------- */
 /* File-system registration change list                                      */
 /* ------------------------------------------------------------------------- */
@@ -630,18 +743,21 @@ KppWalkObjectTypeList(KPP_OB_RESPONSE *Response, ULONG_PTR ObjectType, PCWSTR Ty
     }
 }
 
-NTSTATUS
-KppEnumerateOb(KPP_OB_RESPONSE *Response)
+/* Resolves every exported callback-capable OBJECT_TYPE once. Safe to call
+ * repeatedly; DriverEntry runs it before any IOCTL or watchdog starts. */
+static VOID
+KppBuildObTypeCache(VOID)
 {
     ULONG exportCount;
     ULONG index;
-    ULONG_PTR seenTypes[64];
-    ULONG seenCount = 0;
 
-    RtlZeroMemory(Response, sizeof(*Response));
+    if (g_ObTypesReady) {
+        return;
+    }
+    g_ObTypeCount = 0;
     exportCount = KppGetExportCount();
 
-    for (index = 0; index < exportCount; index++) {
+    for (index = 0; index < exportCount && g_ObTypeCount < 64; index++) {
         char nameBuf[KPP_EXPORT_NAME_MAX];
         ULONG_PTR variableAddress;
         ULONG_PTR objectType = 0;
@@ -658,24 +774,36 @@ KppEnumerateOb(KPP_OB_RESPONSE *Response)
         if (!KppProbeObjectType(variableAddress, &objectType, typeName, KPP_OB_TYPENAME_CHARS)) {
             continue;
         }
-
-        for (i = 0; i < seenCount; i++) {
-            if (seenTypes[i] == objectType) {
+        for (i = 0; i < g_ObTypeCount; i++) {
+            if (g_ObTypes[i] == objectType) {
                 break;
             }
         }
-        if (i < seenCount) {
+        if (i < g_ObTypeCount) {
             continue;
         }
-        if (seenCount < 64) {
-            seenTypes[seenCount++] = objectType;
-        }
-
         if (typeName[0] == L'\0') {
             KppDeriveTypeName(nameBuf, typeName, KPP_OB_TYPENAME_CHARS);
         }
+        g_ObTypes[g_ObTypeCount] = objectType;
+        RtlCopyMemory(g_ObTypeNames[g_ObTypeCount], typeName, sizeof(typeName));
+        g_ObTypeNames[g_ObTypeCount][KPP_OB_TYPENAME_CHARS - 1] = L'\0';
+        g_ObTypeCount++;
+    }
+    g_ObTypesReady = TRUE;
+}
+
+NTSTATUS
+KppEnumerateOb(KPP_OB_RESPONSE *Response)
+{
+    ULONG index;
+
+    RtlZeroMemory(Response, sizeof(*Response));
+    KppBuildObTypeCache();
+
+    for (index = 0; index < g_ObTypeCount; index++) {
         Response->TypeCount++;
-        KppWalkObjectTypeList(Response, objectType, typeName);
+        KppWalkObjectTypeList(Response, g_ObTypes[index], g_ObTypeNames[index]);
     }
 
     return STATUS_SUCCESS;
@@ -684,44 +812,8 @@ KppEnumerateOb(KPP_OB_RESPONSE *Response)
 ULONG
 KppCountObCallbackTypes(VOID)
 {
-    ULONG exportCount;
-    ULONG index;
-    ULONG count = 0;
-    ULONG_PTR seenTypes[64];
-    ULONG seenCount = 0;
-
-    exportCount = KppGetExportCount();
-    for (index = 0; index < exportCount; index++) {
-        char nameBuf[KPP_EXPORT_NAME_MAX];
-        ULONG_PTR variableAddress;
-        ULONG_PTR objectType = 0;
-        WCHAR typeName[KPP_OB_TYPENAME_CHARS];
-        ULONG i;
-
-        if (!KppGetExportNameBuf(index, nameBuf, sizeof(nameBuf), NULL)) {
-            continue;
-        }
-        if (!KppIsTypeExportName(nameBuf)) {
-            continue;
-        }
-        variableAddress = KppGetExportAddress(index);
-        if (!KppProbeObjectType(variableAddress, &objectType, typeName, KPP_OB_TYPENAME_CHARS)) {
-            continue;
-        }
-        for (i = 0; i < seenCount; i++) {
-            if (seenTypes[i] == objectType) {
-                break;
-            }
-        }
-        if (i < seenCount) {
-            continue;
-        }
-        if (seenCount < 64) {
-            seenTypes[seenCount++] = objectType;
-        }
-        count++;
-    }
-    return count;
+    KppBuildObTypeCache();
+    return g_ObTypeCount;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -851,49 +943,190 @@ KppCollectObjectTypeTargets(KPP_CALLBACK_TARGET *Targets, ULONG MaxTargets, ULON
 ULONG
 KppCollectObTargets(KPP_CALLBACK_TARGET *Targets, ULONG MaxTargets)
 {
-    ULONG exportCount;
     ULONG index;
     ULONG out = 0;
-    ULONG_PTR seenTypes[64];
-    ULONG seenCount = 0;
 
     if (Targets == NULL || MaxTargets == 0) {
         return 0;
     }
 
-    exportCount = KppGetExportCount();
-    for (index = 0; index < exportCount && out < MaxTargets; index++) {
-        char nameBuf[KPP_EXPORT_NAME_MAX];
-        ULONG_PTR variableAddress;
-        ULONG_PTR objectType = 0;
-        WCHAR typeName[KPP_OB_TYPENAME_CHARS];
-        ULONG i;
-
-        if (!KppGetExportNameBuf(index, nameBuf, sizeof(nameBuf), NULL)) {
-            continue;
-        }
-        if (!KppIsTypeExportName(nameBuf)) {
-            continue;
-        }
-        variableAddress = KppGetExportAddress(index);
-        if (!KppProbeObjectType(variableAddress, &objectType, typeName, KPP_OB_TYPENAME_CHARS)) {
-            continue;
-        }
-        for (i = 0; i < seenCount; i++) {
-            if (seenTypes[i] == objectType) {
-                break;
-            }
-        }
-        if (i < seenCount) {
-            continue;
-        }
-        if (seenCount < 64) {
-            seenTypes[seenCount++] = objectType;
-        }
-
-        out += KppCollectObjectTypeTargets(Targets + out, MaxTargets - out, objectType);
+    KppBuildObTypeCache();
+    for (index = 0; index < g_ObTypeCount && out < MaxTargets; index++) {
+        out += KppCollectObjectTypeTargets(Targets + out, MaxTargets - out, g_ObTypes[index]);
     }
     return out;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Own-entry self-audit (read-only)                                          */
+/* ------------------------------------------------------------------------- */
+
+static BOOLEAN
+KppOwnRangeContains(ULONG_PTR ImageBase, ULONG ImageSize, ULONG_PTR Address)
+{
+    if (ImageBase == 0 || ImageSize == 0 || Address < ImageBase) {
+        return FALSE;
+    }
+    return (Address - ImageBase) < (ULONG_PTR)ImageSize;
+}
+
+static BOOLEAN
+KppOwnRef(ULONG_PTR ImageBase, ULONG ImageSize, ULONG_PTR DriverObject,
+          ULONG_PTR CodeAddress, ULONG_PTR Context)
+{
+    if (KppOwnRangeContains(ImageBase, ImageSize, CodeAddress)) {
+        return TRUE;
+    }
+    if (KppOwnRangeContains(ImageBase, ImageSize, Context)) {
+        return TRUE;
+    }
+    return DriverObject != 0 && Context == DriverObject;
+}
+
+static ULONG
+KppCountOwnNotifyEntries(ULONG_PTR ImageBase, ULONG ImageSize, ULONG_PTR DriverObject)
+{
+    ULONG_PTR arrays[3];
+    ULONG a;
+    ULONG total = 0;
+
+    arrays[0] = g_ProcessArray;
+    arrays[1] = g_ThreadArray;
+    arrays[2] = g_ImageArray;
+
+    for (a = 0; a < 3; a++) {
+        ULONG slot;
+
+        if (arrays[a] == 0) {
+            continue;
+        }
+        for (slot = 0; slot < KPP_NOTIFY_SLOTS; slot++) {
+            ULONG64 raw = 0;
+            ULONG64 function = 0;
+            ULONG64 context = 0;
+            ULONG_PTR block;
+
+            if (!KppSafeReadU64(arrays[a] + ((ULONG_PTR)slot * sizeof(ULONG64)), &raw) || raw == 0) {
+                continue;
+            }
+            block = (ULONG_PTR)raw & KPP_FAST_REF_MASK;
+            if (!KppIsKernelAddress(block)) {
+                continue;
+            }
+            if (!KppSafeReadU64(block + KPP_EX_CALLBACK_FUNCTION_OFFSET, &function)) {
+                continue;
+            }
+            (VOID)KppSafeReadU64(block + KPP_EX_CALLBACK_CONTEXT_OFFSET, &context);
+            if (KppOwnRef(ImageBase, ImageSize, DriverObject,
+                          (ULONG_PTR)function, (ULONG_PTR)context)) {
+                total++;
+            }
+        }
+    }
+    return total;
+}
+
+static ULONG
+KppCountOwnObEntries(ULONG_PTR ImageBase, ULONG ImageSize, ULONG_PTR DriverObject)
+{
+    ULONG index;
+    ULONG total = 0;
+
+    KppBuildObTypeCache();
+    for (index = 0; index < g_ObTypeCount; index++) {
+        ULONG_PTR head = g_ObTypes[index] + KPP_OB_CALLBACKLIST_OFFSET;
+        ULONG_PTR cur = 0;
+        ULONG_PTR prev = head;
+        ULONG guard;
+
+        if (!KppSafeReadU64(head, &cur)) {
+            continue;
+        }
+        for (guard = 0; guard < KPP_LIST_WALK_LIMIT && cur != head; guard++) {
+            ULONG_PTR next = 0;
+            ULONG_PTR back = 0;
+            ULONG_PTR pre = 0;
+            ULONG_PTR post = 0;
+            ULONG_PTR block = 0;
+            ULONG_PTR context = 0;
+
+            if (!KppIsKernelAddress(cur) || (cur & 7u) != 0) {
+                break;
+            }
+            if (!KppSafeReadU64(cur, &next) || !KppSafeReadU64(cur + 8, &back)) {
+                break;
+            }
+            if (back != prev) {
+                break;
+            }
+            (VOID)KppSafeReadU64(cur + KPP_OB_ENTRY_PRE_OFFSET, &pre);
+            (VOID)KppSafeReadU64(cur + KPP_OB_ENTRY_POST_OFFSET, &post);
+            (VOID)KppSafeReadU64(cur + KPP_OB_ENTRY_BLOCK_OFFSET, &block);
+            if (KppIsKernelAddress(block)) {
+                (VOID)KppSafeReadU64(block + KPP_OB_BLOCK_CONTEXT_OFFSET, &context);
+            }
+            if (KppOwnRangeContains(ImageBase, ImageSize, pre) ||
+                KppOwnRangeContains(ImageBase, ImageSize, post) ||
+                KppOwnRef(ImageBase, ImageSize, DriverObject, 0, context)) {
+                total++;
+            }
+            prev = cur;
+            cur = next;
+        }
+    }
+    return total;
+}
+
+static ULONG
+KppCountOwnFsEntries(ULONG_PTR ImageBase, ULONG ImageSize, ULONG_PTR DriverObject)
+{
+    ULONG_PTR head = g_FsListHead;
+    ULONG_PTR cur = 0;
+    ULONG_PTR prev;
+    ULONG guard;
+    ULONG total = 0;
+
+    if (head == 0 || !KppSafeReadU64(head, &cur)) {
+        return 0;
+    }
+    prev = head;
+    for (guard = 0; guard < KPP_LIST_WALK_LIMIT && cur != head; guard++) {
+        ULONG_PTR next = 0;
+        ULONG_PTR back = 0;
+        ULONG_PTR entryDriver = 0;
+        ULONG_PTR callback = 0;
+
+        if (!KppIsKernelAddress(cur) || (cur & 7u) != 0) {
+            break;
+        }
+        if (!KppSafeReadU64(cur, &next) || !KppSafeReadU64(cur + 8, &back)) {
+            break;
+        }
+        if (back != prev) {
+            break;
+        }
+        (VOID)KppSafeReadU64(cur + KPP_FS_ENTRY_DRIVER_OFFSET, &entryDriver);
+        (VOID)KppSafeReadU64(cur + KPP_FS_ENTRY_CALLBACK_OFFSET, &callback);
+        if (KppOwnRangeContains(ImageBase, ImageSize, callback) ||
+            KppOwnRangeContains(ImageBase, ImageSize, entryDriver) ||
+            (DriverObject != 0 && entryDriver == DriverObject)) {
+            total++;
+        }
+        prev = cur;
+        cur = next;
+    }
+    return total;
+}
+
+ULONG
+KppCountOwnCallbackEntries(ULONG_PTR ImageBase, ULONG ImageSize, ULONG_PTR DriverObject)
+{
+    if (ImageBase == 0 || ImageSize == 0) {
+        return 0;
+    }
+    return KppCountOwnNotifyEntries(ImageBase, ImageSize, DriverObject) +
+           KppCountOwnObEntries(ImageBase, ImageSize, DriverObject) +
+           KppCountOwnFsEntries(ImageBase, ImageSize, DriverObject);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -910,20 +1143,8 @@ KppCallbacksInitialize(VOID)
     g_ImageArray = (ULONG_PTR)KppFindNotifyArray("PsSetLoadImageNotifyRoutineEx",
                                                  "PsSetLoadImageNotifyRoutine");
     g_FsListHead = KppFindFsListHead();
-
-    if (g_ProcessArray == 0) {
-        DbgPrint("KppPhantom: PspCreateProcessNotifyRoutine unresolved\n");
-    }
-    if (g_ThreadArray == 0) {
-        DbgPrint("KppPhantom: PspCreateThreadNotifyRoutine unresolved\n");
-    }
-    if (g_ImageArray == 0) {
-        DbgPrint("KppPhantom: PspLoadImageNotifyRoutine unresolved\n");
-    }
-    if (g_FsListHead == 0) {
-        DbgPrint("KppPhantom: IopFsRegistrationChangeList unresolved\n");
-    }
-
+    g_NotifyMask = KppFindNotifyEnableMask();
+    KppBuildObTypeCache();
     return STATUS_SUCCESS;
 }
 
@@ -931,12 +1152,19 @@ ULONG_PTR
 KppGetTableAddress(KPP_TABLE_ID Id)
 {
     switch (Id) {
-    case KppTableProcess: return g_ProcessArray;
-    case KppTableThread:  return g_ThreadArray;
-    case KppTableImage:   return g_ImageArray;
-    case KppTableFsList:  return g_FsListHead;
-    default:              return 0;
+    case KppTableProcess:    return g_ProcessArray;
+    case KppTableThread:     return g_ThreadArray;
+    case KppTableImage:      return g_ImageArray;
+    case KppTableFsList:     return g_FsListHead;
+    case KppTableNotifyMask: return g_NotifyMask;
+    default:                 return 0;
     }
+}
+
+ULONG_PTR
+KppGetNotifyMask(VOID)
+{
+    return g_NotifyMask;
 }
 
 /* ------------------------------------------------------------------------- */

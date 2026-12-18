@@ -255,6 +255,18 @@ pub fn restore_all(handle: HANDLE) -> Result<KppHideResponse, String> {
     ioctl_fixed::<KppHideResponse>(handle, KPP_IOCTL_RESTORE_ALL)
 }
 
+pub fn runtime_status(handle: HANDLE) -> Result<KppRuntimeResponse, String> {
+    ioctl_fixed::<KppRuntimeResponse>(handle, KPP_IOCTL_RUNTIME_STATUS)
+}
+
+pub fn guard_status(handle: HANDLE) -> Result<KppGuardResponse, String> {
+    ioctl_fixed::<KppGuardResponse>(handle, KPP_IOCTL_GUARD_STATUS)
+}
+
+pub fn guard_verify(handle: HANDLE) -> Result<KppGuardResponse, String> {
+    ioctl_fixed::<KppGuardResponse>(handle, KPP_IOCTL_GUARD_VERIFY)
+}
+
 /// METHOD_BUFFERED IOCTL with an 8-byte input and a fixed 16-byte response.
 pub fn restore_one(handle: HANDLE, index: u32) -> Result<KppHideResponse, String> {
     let request = KppRestoreOneRequest { index, reserved: 0 };

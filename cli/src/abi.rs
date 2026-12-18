@@ -7,8 +7,8 @@
 
 use std::mem::size_of;
 
-pub const KPP_DRIVER_VERSION: u32 = 0x0100;
-pub const KPP_DEVICE_PATH: &str = "\\\\.\\KppPhantom";
+pub const KPP_DRIVER_VERSION: u32 = 0x0201;
+pub const KPP_DEVICE_PATH: &str = "\\\\.\\CtxSvc";
 
 const FILE_DEVICE_UNKNOWN: u32 = 0x0000_0022;
 const METHOD_BUFFERED: u32 = 0;
@@ -27,10 +27,14 @@ pub const KPP_IOCTL_HIDE_OB: u32 = ctl_code(FILE_DEVICE_UNKNOWN, 0x805, METHOD_B
 pub const KPP_IOCTL_PATCH_STATUS: u32 = ctl_code(FILE_DEVICE_UNKNOWN, 0x806, METHOD_BUFFERED, FILE_READ_ACCESS);
 pub const KPP_IOCTL_RESTORE_ALL: u32 = ctl_code(FILE_DEVICE_UNKNOWN, 0x807, METHOD_BUFFERED, FILE_READ_ACCESS);
 pub const KPP_IOCTL_RESTORE_ONE: u32 = ctl_code(FILE_DEVICE_UNKNOWN, 0x808, METHOD_BUFFERED, FILE_READ_ACCESS);
+pub const KPP_IOCTL_RUNTIME_STATUS: u32 = ctl_code(FILE_DEVICE_UNKNOWN, 0x809, METHOD_BUFFERED, FILE_READ_ACCESS);
+pub const KPP_IOCTL_GUARD_STATUS: u32 = ctl_code(FILE_DEVICE_UNKNOWN, 0x80A, METHOD_BUFFERED, FILE_READ_ACCESS);
+pub const KPP_IOCTL_GUARD_VERIFY: u32 = ctl_code(FILE_DEVICE_UNKNOWN, 0x80B, METHOD_BUFFERED, FILE_READ_ACCESS);
 
 pub const KPP_HIDE_MODE_OWN: u32 = 0;
 pub const KPP_HIDE_MODE_NT: u32 = 1;
 pub const KPP_HIDE_MODE_GHOST: u32 = 2;
+pub const KPP_HIDE_MODE_PHANTOM: u32 = 3;
 
 pub const KPP_PATCH_MAX: usize = 384;
 pub const KPP_PATCH_KIND_NOTIFY: u32 = 0;
@@ -38,11 +42,14 @@ pub const KPP_PATCH_KIND_OB_PRE: u32 = 1;
 pub const KPP_PATCH_KIND_OB_POST: u32 = 2;
 pub const KPP_PATCH_KIND_ENTRY_VOID: u32 = 3;
 pub const KPP_PATCH_KIND_ENTRY_ZERO: u32 = 4;
+pub const KPP_PATCH_KIND_MASK_NOTIFY: u32 = 5;
+pub const KPP_PATCH_KIND_OB_RUNDOWN: u32 = 6;
 
 pub const KPP_PATCH_TABLE_PROCESS: u32 = 0;
 pub const KPP_PATCH_TABLE_THREAD: u32 = 1;
 pub const KPP_PATCH_TABLE_IMAGE: u32 = 2;
 pub const KPP_PATCH_TABLE_OB: u32 = 3;
+pub const KPP_PATCH_TABLE_NOTIFY_MASK: u32 = 4;
 
 pub const KPP_NOTIFY_PROCESS: u32 = 0;
 pub const KPP_NOTIFY_THREAD: u32 = 1;
@@ -191,6 +198,48 @@ pub struct KppRestoreOneRequest {
     pub reserved: u32,
 }
 
+pub const KPP_RUNTIME_FLAG_MASK_RESOLVED: u32 = 1 << 0;
+pub const KPP_RUNTIME_FLAG_WATCHDOG: u32 = 1 << 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KppRuntimeResponse {
+    pub notify_mask_patched: u32,
+    pub watchdog_runs: u32,
+    pub notify_mask: u64,
+    pub notify_mask_value: u32,
+    pub flags: u32,
+}
+
+pub const KPP_GUARD_FLAG_INSTALLED: u32 = 1 << 0;
+pub const KPP_GUARD_FLAG_THREAD: u32 = 1 << 1;
+pub const KPP_GUARD_FLAG_CODE_GUARDED: u32 = 1 << 3;
+pub const KPP_GUARD_FLAG_DISPATCH_GUARDED: u32 = 1 << 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KppGuardResponse {
+    pub driver_object: u64,
+    pub device_object: u64,
+    pub driver_start: u64,
+    pub driver_size: u32,
+    pub flags: u32,
+    pub own_callback_entries: u32,
+    pub dispatch_slots: u32,
+    pub code_sections: u32,
+    pub code_bytes: u32,
+    pub ticks: u32,
+    pub dispatch_restores: u32,
+    pub device_restores: u32,
+    pub symlink_restores: u32,
+    pub code_pages_restored: u32,
+    pub code_bytes_restored: u32,
+    pub last_mismatch_pages: u32,
+    pub reserved: u32,
+    pub reserved2: u32,
+    pub reserved3: u32,
+}
+
 // Compile-time ABI size checks (mirror the C_ASSERTs in callbacks.c).
 const _: () = assert!(size_of::<KppInfoResponse>() == 88);
 const _: () = assert!(size_of::<KppNotifyEntry>() == 40);
@@ -204,6 +253,8 @@ const _: () = assert!(size_of::<KppPatchResponse>() == 8 + 384 * 40);
 const _: () = assert!(size_of::<KppHideResponse>() == 20);
 const _: () = assert!(size_of::<KppHideRequest>() == 8);
 const _: () = assert!(size_of::<KppRestoreOneRequest>() == 8);
+const _: () = assert!(size_of::<KppRuntimeResponse>() == 24);
+const _: () = assert!(size_of::<KppGuardResponse>() == 88);
 
 pub fn wide_to_string(chars: &[u16], max_chars: usize) -> String {
     let limit = max_chars.min(chars.len());
@@ -230,6 +281,9 @@ mod tests {
         assert_eq!(KPP_IOCTL_PATCH_STATUS, 0x0022_6018);
         assert_eq!(KPP_IOCTL_RESTORE_ALL, 0x0022_601C);
         assert_eq!(KPP_IOCTL_RESTORE_ONE, 0x0022_6020);
+        assert_eq!(KPP_IOCTL_RUNTIME_STATUS, 0x0022_6024);
+        assert_eq!(KPP_IOCTL_GUARD_STATUS, 0x0022_6028);
+        assert_eq!(KPP_IOCTL_GUARD_VERIFY, 0x0022_602C);
     }
 
     #[test]

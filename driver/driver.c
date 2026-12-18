@@ -4,9 +4,12 @@
  * WDM control device: DriverEntry, unload, IRP dispatch and the IOCTLs defined
  * in kpp_ioctl.h.
  *
- * The ENUM_* IOCTLs are read-only. The HIDE_* / RESTORE_* IOCTLs swap callback
- * function pointers inside NonPagedPoolNx blocks (see hide.c); unload restores
- * every swapped pointer before the device is deleted.
+ * The ENUM_* IOCTLs are read-only. The HIDE_* / RESTORE_* IOCTLs neutralise
+ * callbacks (see hide.c). guard.c keeps this driver out of every enumerable
+ * callback registry and guards its own IRP dispatch / device / code surface.
+ * No DKOM: the driver keeps its native module identity, its service key, its
+ * on-disk image and its normal DriverObject <-> device link untouched. Unload
+ * stops both watchdogs, restores every patch, then deletes the device.
  *
  * Device ACL: SYSTEM + Builtin Administrators only (SDDL_DEVOBJ_SYS_ALL_ADM_ALL).
  */
@@ -16,6 +19,7 @@
 #include "resolve.h"
 #include "callbacks.h"
 #include "hide.h"
+#include "guard.h"
 
 /* Private setup-class GUID for the control device. Not an FDO. */
 static const GUID g_KppDeviceClassGuid = {
@@ -293,6 +297,65 @@ KppDispatchDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         }
         break;
 
+    case KPP_IOCTL_RUNTIME_STATUS:
+        if (inputLength != 0) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        if (outputLength < sizeof(KPP_RUNTIME_RESPONSE)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        if (buffer == NULL) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        {
+            KPP_RUNTIME_RESPONSE *response = (KPP_RUNTIME_RESPONSE *)buffer;
+            RtlZeroMemory(response, sizeof(*response));
+            KppHideFillRuntimeStatus(response);
+            status = STATUS_SUCCESS;
+            information = sizeof(*response);
+        }
+        break;
+
+    case KPP_IOCTL_GUARD_STATUS:
+        if (inputLength != 0) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        if (outputLength < sizeof(KPP_GUARD_RESPONSE)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        if (buffer == NULL) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        KppGuardFillStatus((KPP_GUARD_RESPONSE *)buffer);
+        status = STATUS_SUCCESS;
+        information = sizeof(KPP_GUARD_RESPONSE);
+        break;
+
+    case KPP_IOCTL_GUARD_VERIFY:
+        if (inputLength != 0) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        if (outputLength < sizeof(KPP_GUARD_RESPONSE)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        if (buffer == NULL) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        status = KppGuardVerify((KPP_GUARD_RESPONSE *)buffer);
+        if (NT_SUCCESS(status)) {
+            information = sizeof(KPP_GUARD_RESPONSE);
+        }
+        break;
+
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;
         break;
@@ -309,8 +372,10 @@ KppDriverUnload(PDRIVER_OBJECT DriverObject)
 {
     UNICODE_STRING symlinkName;
 
-    /* Restore every callback pointer BEFORE this image goes away; a live
-     * patch would point into freed memory and bugcheck on the next event. */
+    /* Stop the self-shield first and relink the control device, then restore
+     * every callback patch BEFORE this image goes away; a live patch would
+     * point into freed memory and bugcheck on the next event. */
+    KppGuardTeardown();
     KppHideTeardown();
 
     RtlInitUnicodeString(&symlinkName, KPP_SYMLINK_NAME);
@@ -334,7 +399,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     status = KppResolveInitialize(DriverObject);
     if (!NT_SUCCESS(status)) {
-        DbgPrint("KppPhantom: failed to locate ntoskrnl image (0x%08X)\n", status);
+        DbgPrint("CtxSvc: failed to locate ntoskrnl image (0x%08X)\n", status);
         return status;
     }
 
@@ -342,9 +407,13 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     status = KppHideInitialize();
     if (!NT_SUCCESS(status)) {
-        DbgPrint("KppPhantom: hide engine init failed (0x%08X)\n", status);
+        DbgPrint("CtxSvc: hide engine init failed (0x%08X)\n", status);
         return status;
     }
+
+    /* Native identity only: no loader-entry, PE-header or DriverName rewrite.
+     * No device-list unlink. The driver stays a plainly visible, normally
+     * linked module with zero callback registrations. */
 
     RtlInitUnicodeString(&deviceName, KPP_DEVICE_NAME);
     RtlInitUnicodeString(&symlinkName, KPP_SYMLINK_NAME);
@@ -359,7 +428,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
                                   &g_KppDeviceClassGuid,
                                   &deviceObject);
     if (!NT_SUCCESS(status)) {
-        DbgPrint("KppPhantom: IoCreateDeviceSecure failed (0x%08X)\n", status);
+        DbgPrint("CtxSvc: IoCreateDeviceSecure failed (0x%08X)\n", status);
         return status;
     }
 
@@ -368,7 +437,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     status = IoCreateSymbolicLink(&symlinkName, &deviceName);
     if (!NT_SUCCESS(status)) {
-        DbgPrint("KppPhantom: IoCreateSymbolicLink failed (0x%08X)\n", status);
+        DbgPrint("CtxSvc: IoCreateSymbolicLink failed (0x%08X)\n", status);
         IoDeleteDevice(deviceObject);
         return status;
     }
@@ -382,7 +451,12 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = KppDispatchDeviceControl;
     DriverObject->DriverUnload = KppDriverUnload;
 
-    DbgPrint("KppPhantom: loaded (ntoskrnl=%p size=0x%X build=%lu)\n",
+    /* Own-callback / IRP self-shield: snapshots the dispatch table and code
+     * pages so tampering is restored. The device stays normally linked and
+     * visible; no entries are registered in any enumerable callback registry. */
+    (VOID)KppGuardInstall(DriverObject, deviceObject);
+
+    DbgPrint("CtxSvc: loaded (ntoskrnl=%p size=0x%X build=%lu)\n",
              g_KppNtBase, g_KppNtSize, g_KppNtBuild);
 
     return STATUS_SUCCESS;

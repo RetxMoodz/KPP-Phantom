@@ -133,7 +133,7 @@ Write-Host "configuration : $Configuration"
 # ---------------------------------------------------------------------------
 # 1. Kernel driver (WDM, no CRT, /GS- like the standard WDK build)
 # ---------------------------------------------------------------------------
-$driverSources = @('driver.c', 'resolve.c', 'callbacks.c', 'hide.c')
+$driverSources = @('driver.c', 'resolve.c', 'callbacks.c', 'hide.c', 'guard.c')
 $driverObjects = @()
 $clFlags = @(
     '/nologo', '/c', '/GS-', '/Gm-', '/Gy', '/Oi', $optFlag, '/W4', '/WX',
